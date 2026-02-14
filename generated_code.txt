@@ -1,0 +1,620 @@
+{
+  "tech_stack": {
+    "frontend": "React",
+    "backend": "FastAPI",
+    "application_type": "SaaS",
+    "architecture_pattern": "Monolithic",
+    "database": "PostgreSQL",
+    "orm": "SQLAlchemy (with async support via SQLModel)",
+    "authentication": "JWT (PyJWT), password hashing (bcrypt)",
+    "other_libraries": [
+      "python-dotenv",
+      "alembic",
+      "passlib[bcrypt]",
+      "pydantic[email]",
+      "fastapi",
+      "uvicorn",
+      "asyncpg",
+      "slowapi (rate limiting)",
+      "python-multipart",
+      "httpx"
+    ]
+  },
+  "project_structure": "
+app/
+├── __init__.py
+├── main.py
+├── config.py
+├── db.py
+├── models/
+│   ├── __init__.py
+│   ├── user.py
+│   ├── account_status.py
+│   ├── session.py
+│   └── auth_token.py
+├── schemas/
+│   ├── __init__.py
+│   ├── user.py
+│   ├── auth.py
+│   └── session.py
+├── services/
+│   ├── __init__.py
+│   ├── auth.py
+│   ├── user.py
+│   └── rate_limit.py
+├── routes/
+│   ├── __init__.py
+│   └── auth.py
+├── utils/
+│   ├── __init__.py
+│   ├── security.py
+│   └── i18n.py
+alembic/
+  (standard Alembic migration files)
+.env.example
+requirements.txt
+README.md
+",
+  "files": {
+    "app/main.py": 
+"import logging
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.sessions import SessionMiddleware
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+
+from app.config import settings
+from app.routes import auth as auth_routes
+
+# Logging setup
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Rate Limiter
+limiter = Limiter(key_func=get_remote_address)
+
+app = FastAPI(
+    title=\"SaaS User Login API\",
+    description=\"Production-ready FastAPI app for secure user login with email\",
+    version=\"1.0.0\"
+)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=[\"*\"],
+    allow_headers=[\"*\"],
+)
+
+# Session Middleware (if needed for session-based auth)
+app.add_middleware(SessionMiddleware, secret_key=settings.SECRET_KEY)
+
+# Rate Limiting
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+# Routers
+app.include_router(auth_routes.router, prefix=\"/api/v1\", tags=[\"auth\"])
+
+@app.get(\"/health\", tags=[\"health\"])
+async def health_check():
+    return {\"status\": \"ok\"}
+",
+    "app/config.py":
+"import os
+from pydantic import BaseSettings, EmailStr, AnyUrl
+from typing import List
+
+class Settings(BaseSettings):
+    PROJECT_NAME: str = \"SaaS User Login API\"
+    SECRET_KEY: str
+    JWT_ALGORITHM: str = \"HS256\"
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    DATABASE_URL: str
+    ALLOWED_ORIGINS: List[str] = [\"*\"]
+
+    # Rate limiting
+    RATE_LIMIT: str = \"5/minute\"
+
+    class Config:
+        env_file = \".env\"
+
+settings = Settings()
+",
+    "app/db.py":
+"from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker, declarative_base
+from app.config import settings
+
+DATABASE_URL = settings.DATABASE_URL
+
+engine = create_async_engine(DATABASE_URL, echo=False, future=True)
+AsyncSessionLocal = sessionmaker(
+    bind=engine, class_=AsyncSession, expire_on_commit=False
+)
+
+Base = declarative_base()
+
+async def get_db():
+    async with AsyncSessionLocal() as session:
+        yield session
+",
+    "app/models/user.py":
+"import uuid
+from sqlalchemy import Column, String, Boolean, Integer, DateTime, ForeignKey
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import relationship
+from datetime import datetime
+from app.db import Base
+
+class User(Base):
+    __tablename__ = \"users\"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    full_name = Column(String(255))
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    account_status_id = Column(Integer, ForeignKey(\"account_statuses.id\"), nullable=False)
+    last_login_at = Column(DateTime)
+    is_verified = Column(Boolean, nullable=False, default=False, index=True)
+    failed_attempts = Column(Integer, nullable=False, default=0)
+    locked_until = Column(DateTime, nullable=True)
+
+    account_status = relationship(\"AccountStatus\", back_populates=\"users\")
+    sessions = relationship(\"Session\", back_populates=\"user\")
+    tokens = relationship(\"AuthenticationToken\", back_populates=\"user\")
+",
+    "app/models/account_status.py":
+"from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import relationship
+from app.db import Base
+
+class AccountStatus(Base):
+    __tablename__ = \"account_statuses\"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(32), unique=True, nullable=False)
+    description = Column(String(255))
+
+    users = relationship(\"User\", back_populates=\"account_status\")
+",
+    "app/models/session.py":
+"import uuid
+from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import relationship
+from datetime import datetime
+from app.db import Base
+
+class Session(Base):
+    __tablename__ = \"sessions\"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey(\"users.id\"), nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=False)
+    ip_address = Column(String(45))
+    user_agent = Column(String(255))
+    is_active = Column(Boolean, nullable=False, default=True, index=True)
+
+    user = relationship(\"User\", back_populates=\"sessions\")
+",
+    "app/models/auth_token.py":
+"import uuid
+from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import relationship
+from datetime import datetime
+from app.db import Base
+
+class AuthenticationToken(Base):
+    __tablename__ = \"auth_tokens\"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey(\"users.id\"), nullable=False, index=True)
+    token = Column(String(512), unique=True, nullable=False, index=True)
+    issued_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=False)
+    revoked = Column(Boolean, nullable=False, default=False)
+
+    user = relationship(\"User\", back_populates=\"tokens\")
+",
+    "app/schemas/user.py":
+"from pydantic import BaseModel, EmailStr, Field
+from typing import Optional
+from uuid import UUID
+from datetime import datetime
+
+class UserBase(BaseModel):
+    email: EmailStr
+    full_name: Optional[str] = None
+
+class UserCreate(UserBase):
+    password: str = Field(..., min_length=8)
+
+class UserResponse(UserBase):
+    id: UUID
+    created_at: datetime
+    updated_at: datetime
+    account_status_id: int
+    last_login_at: Optional[datetime]
+    is_verified: bool
+
+    class Config:
+        orm_mode = True
+",
+    "app/schemas/auth.py":
+"from pydantic import BaseModel, EmailStr, Field
+from typing import Optional
+
+class LoginRequest(BaseModel):
+    email: EmailStr = Field(..., example=\"user@example.com\")
+    password: str = Field(..., min_length=1, example=\"yourpassword\")
+
+class LoginResponse(BaseModel):
+    message: str
+    access_token: str
+    token_type: str = \"bearer\"
+    redirect_url: Optional[str] = \"/dashboard\"
+
+class ErrorResponse(BaseModel):
+    message: str
+",
+    "app/schemas/session.py":
+"from pydantic import BaseModel
+from uuid import UUID
+from datetime import datetime
+
+class SessionResponse(BaseModel):
+    id: UUID
+    user_id: UUID
+    created_at: datetime
+    expires_at: datetime
+    ip_address: str
+    user_agent: str
+    is_active: bool
+
+    class Config:
+        orm_mode = True
+",
+    "app/services/auth.py":
+"from datetime import datetime, timedelta
+from fastapi import HTTPException, status, Depends, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+from jose import jwt
+from passlib.context import CryptContext
+from app.config import settings
+from app.models.user import User
+from app.models.account_status import AccountStatus
+from app.models.session import Session
+from app.models.auth_token import AuthenticationToken
+from app.schemas.auth import LoginRequest
+from app.db import get_db
+from app.utils.security import verify_password, get_password_hash
+from app.utils.i18n import translate
+from uuid import uuid4
+
+pwd_context = CryptContext(schemes=[\"bcrypt\"], deprecated=\"auto\")
+
+async def authenticate_user(db: AsyncSession, email: str, password: str):
+    stmt = select(User).where(User.email == email.lower().strip())
+    result = await db.execute(stmt)
+    user = result.scalar_one_or_none()
+    if not user:
+        return None
+    if not verify_password(password, user.password_hash):
+        return None
+    return user
+
+async def check_account_status(user: User, db: AsyncSession):
+    # Fetch account status
+    stmt = select(AccountStatus).where(AccountStatus.id == user.account_status_id)
+    result = await db.execute(stmt)
+    status_obj = result.scalar_one_or_none()
+    if not status_obj:
+        return False, \"Account status not found.\"
+    if status_obj.name.lower() != \"active\":
+        return False, translate(\"Account is inactive, locked, or unverified.\")
+    if not user.is_verified:
+        return False, translate(\"Account is inactive, locked, or unverified.\")
+    return True, None
+
+def create_access_token(data: dict, expires_delta: timedelta = None):
+    to_encode = data.copy()
+    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES))
+    to_encode.update({\"exp\": expire})
+    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    return encoded_jwt, expire
+
+async def create_session_and_token(db: AsyncSession, user: User, request: Request):
+    # Create session
+    session_id = uuid4()
+    expires_at = datetime.utcnow() + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
+    ip_address = request.client.host if request.client else None
+    user_agent = request.headers.get(\"user-agent\", \"\")
+    session = Session(
+        id=session_id,
+        user_id=user.id,
+        created_at=datetime.utcnow(),
+        expires_at=expires_at,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        is_active=True
+    )
+    db.add(session)
+    # Create JWT
+    token_data = {\"sub\": str(user.id), \"session_id\": str(session_id)}
+    access_token, token_expiry = create_access_token(token_data)
+    # Store token in DB
+    token_obj = AuthenticationToken(
+        id=uuid4(),
+        user_id=user.id,
+        token=access_token,
+        issued_at=datetime.utcnow(),
+        expires_at=token_expiry,
+        revoked=False
+    )
+    db.add(token_obj)
+    await db.commit()
+    return access_token
+
+async def increment_failed_attempts(db: AsyncSession, user: User, max_attempts: int = 5, lock_minutes: int = 15):
+    user.failed_attempts += 1
+    if user.failed_attempts >= max_attempts:
+        user.locked_until = datetime.utcnow() + timedelta(minutes=lock_minutes)
+    await db.commit()
+
+async def reset_failed_attempts(db: AsyncSession, user: User):
+    user.failed_attempts = 0
+    user.locked_until = None
+    user.last_login_at = datetime.utcnow()
+    await db.commit()
+",
+    "app/services/user.py":
+"from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+from app.models.user import User
+
+async def get_user_by_email(db: AsyncSession, email: str):
+    stmt = select(User).where(User.email == email.lower().strip())
+    result = await db.execute(stmt)
+    return result.scalar_one_or_none()
+",
+    "app/services/rate_limit.py":
+"# This file can be used for custom rate limiting logic if needed.
+# For now, we use slowapi in main.py for global rate limiting.
+",
+    "app/routes/auth.py":
+"from fastapi import APIRouter, Depends, HTTPException, status, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+from slowapi.util import get_remote_address
+from slowapi import Limiter
+from app.db import get_db
+from app.schemas.auth import LoginRequest, LoginResponse, ErrorResponse
+from app.services.auth import (
+    authenticate_user,
+    check_account_status,
+    create_session_and_token,
+    increment_failed_attempts,
+    reset_failed_attempts
+)
+from app.services.user import get_user_by_email
+from app.utils.i18n import translate
+from app.config import settings
+from datetime import datetime
+
+router = APIRouter()
+limiter = Limiter(key_func=get_remote_address)
+
+@router.post(\"/login\", response_model=LoginResponse, responses={
+    400: {\"model\": ErrorResponse},
+    401: {\"model\": ErrorResponse},
+    403: {\"model\": ErrorResponse},
+    429: {\"model\": ErrorResponse}
+})
+@limiter.limit(settings.RATE_LIMIT)
+async def login(
+    request: Request,
+    login_req: LoginRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    email = login_req.email.strip().lower()
+    password = login_req.password.strip()
+    # Input validation
+    if not email or not password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=translate(\"Invalid input. Please check your email and password.\")
+        )
+    user = await get_user_by_email(db, email)
+    if not user:
+        # Don't reveal if user exists
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=translate(\"Invalid email or password.\")
+        )
+    # Check if account is locked
+    now = datetime.utcnow()
+    if user.locked_until and user.locked_until > now:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=translate(\"Account is inactive, locked, or unverified.\")
+        )
+    # Authenticate password
+    if not await authenticate_user(db, email, password):
+        await increment_failed_attempts(db, user)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=translate(\"Invalid email or password.\")
+        )
+    # Check account status
+    is_active, status_msg = await check_account_status(user, db)
+    if not is_active:
+        await increment_failed_attempts(db, user)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=status_msg or translate(\"Account is inactive, locked, or unverified.\")
+        )
+    # Reset failed attempts
+    await reset_failed_attempts(db, user)
+    # Create session and JWT
+    access_token = await create_session_and_token(db, user, request)
+    return LoginResponse(
+        message=translate(\"Login successful\"),
+        access_token=access_token,
+        redirect_url=\"/dashboard\"
+    )
+",
+    "app/utils/security.py":
+"from passlib.context import CryptContext
+
+pwd_context = CryptContext(schemes=[\"bcrypt\"], deprecated=\"auto\")
+
+def verify_password(plain_password, hashed_password):
+    return pwd_context.verify(plain_password, hashed_password)
+
+def get_password_hash(password):
+    return pwd_context.hash(password)
+",
+    "app/utils/i18n.py":
+"# Simple i18n stub. In production, use Babel or similar.
+def translate(message: str, lang: str = \"en\") -> str:
+    # For demo, just return the message.
+    # Replace with actual translation logic.
+    return message
+",
+    "requirements.txt":
+"fastapi
+uvicorn[standard]
+sqlalchemy[asyncio]
+asyncpg
+alembic
+python-dotenv
+passlib[bcrypt]
+pydantic[email]
+python-multipart
+jose
+slowapi
+httpx
+",
+    ".env.example":
+"SECRET_KEY=your-secret-key
+DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/yourdb
+ALLOWED_ORIGINS=[\"http://localhost:3000\"]
+JWT_ALGORITHM=HS256
+JWT_ACCESS_TOKEN_EXPIRE_MINUTES=60
+RATE_LIMIT=5/minute
+",
+    "README.md":
+"# SaaS User Login API (FastAPI)
+
+Production-ready FastAPI application for secure user login with email and password.
+
+## Features
+
+- User login with email & password (JWT-based)
+- Secure password hashing (bcrypt)
+- Account status checks (active, locked, unverified)
+- Rate limiting to prevent brute-force attacks
+- Internationalization-ready error messages
+- Accessibility and security best practices
+- Async SQLAlchemy ORM (PostgreSQL)
+- Alembic migrations
+
+## Project Structure
+
+\`\`\`
+app/
+  main.py
+  config.py
+  db.py
+  models/
+  schemas/
+  services/
+  routes/
+  utils/
+alembic/
+.env.example
+requirements.txt
+README.md
+\`\`\`
+
+## Setup Instructions
+
+### 1. Clone the repository
+
+\`\`\`
+git clone <your-repo-url>
+cd <repo-folder>
+\`\`\`
+
+### 2. Create and configure environment variables
+
+Copy \`.env.example\` to \`.env\` and fill in your values:
+
+\`\`\`
+cp .env.example .env
+\`\`\`
+
+### 3. Install dependencies
+
+\`\`\`
+python -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+\`\`\`
+
+### 4. Initialize the database
+
+Ensure PostgreSQL is running and your \`DATABASE_URL\` is correct in \`.env\`.
+
+#### a. Run Alembic migrations
+
+\`\`\`
+alembic upgrade head
+\`\`\`
+
+#### b. (Optional) Create initial account statuses
+
+Insert rows into \`account_statuses\` table: \`active\`, \`inactive\`, \`locked\`, \`unverified\`.
+
+### 5. Run the application
+
+\`\`\`
+uvicorn app.main:app --reload
+\`\`\`
+
+### 6. API Documentation
+
+Visit [http://localhost:8000/docs](http://localhost:8000/docs) for interactive Swagger UI.
+
+## Database Migrations
+
+- Alembic is used for migrations.
+- Edit \`alembic/env.py\` to import \`app.db.Base\`.
+- Generate migration after model changes:
+
+\`\`\`
+alembic revision --autogenerate -m \"Describe change\"
+alembic upgrade head
+\`\`\`
+
+## Security Notes
+
+- Always run behind HTTPS in production.
+- Use strong, unique \`SECRET_KEY\`.
+- Set proper CORS origins in \`.env\`.
+
+## License
+
+MIT
+"
+  }
+}
